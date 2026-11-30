@@ -14,6 +14,8 @@ import * as NET from './net.js';
 
 const params = new URLSearchParams(window.location.search);
 const WATCH = (params.get('watch') || '').trim().toUpperCase();
+const JOIN = (params.get('join') || '').trim().toUpperCase();
+const CLIENT = !!JOIN;                 // второй игрок (мультиплеер)
 const GUEST = !!WATCH;
 
 const UP = new THREE.Vector3(0, 1, 0);
@@ -97,13 +99,13 @@ window.addEventListener('resize', () => {
 // ---------------------------------------------------------------- состояние
 const state = {
   level: 0, got: [], hp: 5,
-  stats: { maxHp: 5, blockR: 0.55, evade: 0, bossDmg: 1, weapons: ['sword'] },
+  stats: { maxHp: 5, blockR: 0.55, evade: 0, bossDmg: 1, guardMax: 100, weapons: ['sword'] },
   weapon: 'sword',
   enemies: [], arrows: [], bossPending: null, pickup: null,
   lastDeath: new THREE.Vector3(0, 0, -5), covers: [],
   radius: 11, inTower: false, tower: null, ending: false,
   flame: null, mode: 'play', timer: 0, nextId: 1,
-  guard: 100, guardBroken: 0, guardIdle: 0, guardT: 0,
+  guard: 100, guardBroken: 0, guardIdle: 0, guardT: 0, down: false, p2: null, started: false, rs: 0,
 };
 const DIFF = {
   easy:   { name: 'Лёгкая',  spd: 0.85, wind: 1.2, hp: 0.8, poise: 0.5, combo: 0, counter: 0.1, dodge: 0,   lunge: 0 },
@@ -772,7 +774,7 @@ function makeEnemy(type, cfg = {}, boss = false) {
   scene.add(bar);
 
   const D = DIFF[state.diff] || DIFF.mega;
-  const maxHp = spec.hp * (cfg.hpMul || 1) * D.hp;
+  const maxHp = spec.hp * (cfg.hpMul || 1) * D.hp * (state.p2 ? 1.5 : 1);
   const poiseMax = (boss ? 150 : 65) * D.poise * Math.max(1, scale * 0.8);
   return {
     id: 0, type, spec, root, model: built.model, arm: built.arm, mouth: built.mouth, headG: built.headG, jaw: built.jaw, tick: built.tick,
@@ -893,9 +895,10 @@ function loadLevel(idx, message) {
   clearEnemies();
   buildEnv(cfg);
   state.hp = state.stats.maxHp;
-  state.guard = state.stats.guardMax; state.guardBroken = 0;
+  state.guard = state.stats.guardMax; state.guardBroken = 0; state.down = false; state.rs++;
+  if (state.p2) { const P = state.p2; P.hp = state.stats.maxHp; P.guard = state.stats.guardMax; P.guardBroken = 0; P.down = false; }
   state.mode = 'play';
-  rig.position.set(0, 0, 5);
+  rig.position.set(state.p2 ? -0.8 : 0, 0, 5);
   rig.rotation.set(0, 0, 0);
   camera.rotation.set(0, 0, 0);
   equip(state.stats.weapons.includes(state.weapon) ? state.weapon : 'sword');
@@ -1037,8 +1040,9 @@ function enterTower() {
   state.inTower = true;
   state.mode = 'play';
   buildEnv(TOWER);
-  rig.position.set(0, 0, 3.6);
+  rig.position.set(state.p2 ? -0.6 : 0, 0, 3.6);
   rig.rotation.set(0, 0, 0);
+  state.rs++;
   const pr = makePrincess();
   pr.g.position.set(0, 0.25, -3);
   scene.add(pr.g);
@@ -1052,7 +1056,9 @@ function updateTower(dt, time) {
   const T = state.tower;
   if (!T) return;
   const pg = T.pr.g;
-  tmp.subVectors(head, pg.position); tmp.y = 0;
+  let near = head;
+  for (const P of playersUp()) { const h = posOf(P); if (Math.hypot(h.x - pg.position.x, h.z - pg.position.z) < Math.hypot(near.x - pg.position.x, near.z - pg.position.z)) near = h; }
+  tmp.subVectors(near, pg.position); tmp.y = 0;
   const dist = tmp.length();
   if (T.stage >= 1) { T.ry = Math.atan2(tmp.x, tmp.z); pg.rotation.y = T.ry; }
   T.pr.wave.rotation.z = T.stage >= 1 ? -2.4 + 0.35 * Math.sin(time * 6) : -0.3;
@@ -1073,37 +1079,76 @@ function updateTower(dt, time) {
 }
 
 // ---------------------------------------------------------------- бой
-function updateGuard(dt) {
+// ---- игроки: state — игрок 1 (хост), state.p2 — второй игрок (его положение присылает клиент)
+let curP = state;                       // игрок, которого сейчас атакует враг
+const posOf = (P) => (P === state ? head : P.head);
+const playersUp = () => [state, state.p2].filter((P) => P && !P.down);
+function newP2() {
+  return {
+    hp: state.stats.maxHp, guard: state.stats.guardMax, guardBroken: 0, guardIdle: 0, guardT: 0, down: false,
+    head: new THREE.Vector3(0, 1.6, 5), shieldPos: new THREE.Vector3(), tip: new THREE.Vector3(), mid: new THREE.Vector3(),
+    speed: 0, swingCd: 0, weapon: 'sword', vr: false, blk: false, t: 0, hq: null, swq: null, shq: null,
+  };
+}
+function pickTarget(g) {
+  let best = null, bd = 1e9;
+  for (const P of playersUp()) {
+    const h = posOf(P);
+    const d = (h.x - g.root.position.x) ** 2 + (h.z - g.root.position.z) ** 2;
+    if (d < bd) { bd = d; best = P; }
+  }
+  return best;
+}
+function msgTo(P, text, secs) { if (P === state) showMessage(text, secs, true); else pushEvent('m2', null, null, { t: text, s: secs }); }
+function hapticTo(P, hand, st, ms) { if (P === state) haptic(hand, st, ms); else pushEvent('h2', null, null, { hand, s: st, ms }); }
+const playerSpeed = (P) => (P === state ? swordSpeed : P.speed);
+
+function updateGuardFor(P, dt) {
   const mx = state.stats.guardMax;
-  const old = Math.round(state.guard);
-  if (state.guardBroken > 0) {
-    state.guardBroken -= dt;
-    if (state.guardBroken <= 0) { state.guard = mx * 0.5; showMessage('Щит снова готов', 0.8); }
+  const old = Math.round(P.guard);
+  if (P.guardBroken > 0) {
+    P.guardBroken -= dt;
+    if (P.guardBroken <= 0) { P.guard = mx * 0.5; msgTo(P, 'Щит снова готов', 0.8); }
   } else {
-    state.guardIdle -= dt;
-    if (state.guardIdle <= 0) state.guard = Math.min(mx, state.guard + 16 * dt);
+    P.guardIdle -= dt;
+    if (P.guardIdle <= 0) P.guard = Math.min(mx, P.guard + 16 * dt);
   }
   let att = null;
+  const h = posOf(P);
   for (const g of state.enemies) {
     if (g.dead || !(g.st === 'windup' || g.st === 'strike' || g.st === 'lunge')) continue;
-    if (Math.hypot(head.x - g.root.position.x, head.z - g.root.position.z) < g.reach + 1.6) { att = g; break; }
+    if (Math.hypot(h.x - g.root.position.x, h.z - g.root.position.z) < g.reach + 1.6) { att = g; break; }
   }
-  if (att && playerGuardsAgainst(att)) state.guardT += dt; else state.guardT = 0;
-  if (Math.round(state.guard) !== old && state.mode === 'play') hudDirty = true;
+  if (att && playerGuardsAgainst(att, P)) P.guardT += dt; else P.guardT = 0;
+  if (P === state && Math.round(P.guard) !== old && state.mode === 'play') hudDirty = true;
 }
+function updateGuard(dt) { for (const P of [state, state.p2]) if (P) updateGuardFor(P, dt); }
 let hudDirty = false;
 
-function hurtPlayer(n = 1) {
-  if (Math.random() < state.stats.evade) { showMessage('Амулет защитил!', 0.8); return; }
-  state.hp = Math.max(0, state.hp - n);
-  flashT = 0.5;
-  sfx('hurt');
-  haptic('left', 1, 200); haptic('right', 1, 200);
-  drawHud();
-  if (state.hp <= 0) {
-    state.mode = 'dead';
-    state.timer = 3.5;
-    showMessage('Вы пали в бою...\nУровень начнётся заново', 3.5);
+function hurtPlayer(n = 1, P = curP || state) {
+  if (P.down) return;
+  if (Math.random() < state.stats.evade) { msgTo(P, 'Амулет защитил!', 0.8); return; }
+  P.hp = Math.max(0, P.hp - n);
+  if (P === state) {
+    flashT = 0.5;
+    sfx('hurt');
+    haptic('left', 1, 200); haptic('right', 1, 200);
+    drawHud();
+  } else {
+    pushEvent('p2hurt', null, null, null);
+    A.play('hurt', P.head.x, P.head.z);
+  }
+  if (P.hp <= 0) {
+    P.down = true;
+    const other = P === state ? state.p2 : state;
+    if (other && !other.down) {
+      msgTo(P, 'Вы пали!\nНапарник продолжает бой', 3);
+      showMessage((P === state ? 'Игрок 1' : 'Игрок 2') + ' пал! Держись, напарник!', 2.5);
+    } else {
+      state.mode = 'dead';
+      state.timer = 3.5;
+      showMessage('Вы пали в бою...\nУровень начнётся заново', 3.5);
+    }
   }
 }
 
@@ -1119,15 +1164,18 @@ function coverBlocks(ax, az, bx, bz) {
 }
 
 let blocking = false;
-function playerGuardsAgainst(g) {
-  if (WEAPONS[state.weapon].twoHanded || state.guardBroken > 0) return false;   // двуручное оружие / щит пробит
-  if (!vrActive && !blocking) return false;       // на компьютере щит работает при блоке (Shift / правая кнопка)
-  tmp.subVectors(head, g.root.position); tmp.y = 0;
+function playerGuardsAgainst(g, P = curP || state) {
+  const local = P === state;
+  const w = WEAPONS[local ? state.weapon : P.weapon];
+  if ((w && w.twoHanded) || P.guardBroken > 0) return false;   // двуручное оружие / щит пробит
+  if (local ? (!vrActive && !blocking) : (!P.vr && !P.blk)) return false;   // на компьютере щит работает при блоке (Shift / правая кнопка)
+  const hd = posOf(P);
+  tmp.subVectors(hd, g.root.position); tmp.y = 0;
   const d = tmp.length() || 1;
   tmp.multiplyScalar(1 / d);
-  const hit = tmp2.set(head.x - tmp.x * 0.45, head.y - 0.3, head.z - tmp.z * 0.45);
-  shield.getWorldPosition(shieldPos);
-  return shieldPos.distanceTo(hit) < state.stats.blockR;
+  const hit = tmp2.set(hd.x - tmp.x * 0.45, hd.y - 0.3, hd.z - tmp.z * 0.45);
+  if (local) shield.getWorldPosition(shieldPos);
+  return (local ? shieldPos : P.shieldPos).distanceTo(hit) < state.stats.blockR;
 }
 
 const isHeavy = (g) => g.type === 'golem' || g.type === 'dragon' || g.scale >= 1.5;
@@ -1138,44 +1186,46 @@ function guardCost(g) {
 }
 
 function resolveStrike(g) {
-  tmp.subVectors(head, g.root.position); tmp.y = 0;
+  const P = curP;
+  const hd = posOf(P);
+  tmp.subVectors(hd, g.root.position); tmp.y = 0;
   if (tmp.length() > g.reach + 0.8) return;       // промах
   if (isHeavy(g)) {                                // удар великана: грохот и дрожь
     sfx('stomp', g.root.position.x, g.root.position.z, { h: g.scale * 1.6 });
-    haptic('left', 0.6, 140); haptic('right', 0.6, 140);
+    hapticTo(P, 'left', 0.6, 140); hapticTo(P, 'right', 0.6, 140);
   }
-  if (playerGuardsAgainst(g)) {
-    tmp.subVectors(head, g.root.position); tmp.y = 0; tmp.normalize();
-    if (state.guardT < 0.22) {                     // ПАРИРОВАНИЕ: щит поднят в последний момент
+  if (playerGuardsAgainst(g, P)) {
+    tmp.subVectors(hd, g.root.position); tmp.y = 0; tmp.normalize();
+    if (P.guardT < 0.22) {                         // ПАРИРОВАНИЕ: щит поднят в последний момент
       sfx('parry', g.root.position.x, g.root.position.z);
-      haptic('left', 1, 200);
+      hapticTo(P, 'left', 1, 200);
       g.st = 'recover'; g.t = -1.1; g.resolved = true; g.combo = 0; g.poise = g.poiseMax * 0.3;
       g.kv.addScaledVector(tmp, -4 / Math.max(1, g.scale));
-      state.guard = Math.min(state.stats.guardMax, state.guard + 15);
-      fxSpark(head.x - tmp.x * 0.5, head.y - 0.3, head.z - tmp.z * 0.5, 3, 14, 4, 4);
-      showMessage('Парирование!', 0.9);
+      P.guard = Math.min(state.stats.guardMax, P.guard + 15);
+      fxSpark(hd.x - tmp.x * 0.5, hd.y - 0.3, hd.z - tmp.z * 0.5, 3, 14, 4, 4);
+      msgTo(P, 'Парирование!', 0.9);
       return;
     }
     const cost = guardCost(g);
-    state.guard -= cost; state.guardIdle = 1.4;
+    P.guard -= cost; P.guardIdle = 1.4;
     g.root.position.addScaledVector(tmp, -0.5 / Math.max(1, g.scale));
-    if (state.guard <= 0) {                        // щит не выдержал
-      state.guard = 0; state.guardBroken = 2.2;
+    if (P.guard <= 0) {                            // щит не выдержал
+      P.guard = 0; P.guardBroken = 2.2;
       sfx('guardBreak', g.root.position.x, g.root.position.z);
-      haptic('left', 1, 300);
-      fxSpark(head.x - tmp.x * 0.5, head.y - 0.3, head.z - tmp.z * 0.5, 3, 20, 5, 5);
-      showMessage('Щит пробит!', 1.4);
-      hurtPlayer(g.spec.dmg);
+      hapticTo(P, 'left', 1, 300);
+      fxSpark(hd.x - tmp.x * 0.5, hd.y - 0.3, hd.z - tmp.z * 0.5, 3, 20, 5, 5);
+      msgTo(P, 'Щит пробит!', 1.4);
+      hurtPlayer(g.spec.dmg, P);
     } else {
       sfx('block', g.root.position.x, g.root.position.z);
-      if (state.guard < state.stats.guardMax * 0.3) sfx('guardStrain');
-      haptic('left', 1, 150);
+      if (P.guard < state.stats.guardMax * 0.3) sfx('guardStrain');
+      hapticTo(P, 'left', 1, 150);
       g.st = 'recover'; g.t = -0.2;
-      showMessage(state.guard < state.stats.guardMax * 0.3 ? 'Щит трещит!' : 'Блок!', 0.8);
+      msgTo(P, P.guard < state.stats.guardMax * 0.3 ? 'Щит трещит!' : 'Блок!', 0.8);
     }
-    drawHud();
+    if (P === state) drawHud();
   } else {
-    hurtPlayer(g.spec.dmg);
+    hurtPlayer(g.spec.dmg, P);
   }
 }
 
@@ -1185,15 +1235,17 @@ function mouthPos(g, out) {
 }
 
 function resolveBreath(g) {
+  const P = curP;
+  const hd = posOf(P);
   const from = mouthPos(g, new THREE.Vector3());
-  const to = new THREE.Vector3(head.x, head.y - 0.3, head.z);
+  const to = new THREE.Vector3(hd.x, hd.y - 0.3, hd.z);
   state.flame = { t: 0.7, src: g, to };
   sfx('fireBreath', g.root.position.x, g.root.position.z);
-  tmp.subVectors(head, g.root.position); tmp.y = 0;
+  tmp.subVectors(hd, g.root.position); tmp.y = 0;
   const dist = tmp.length();
-  if (coverBlocks(from.x, from.z, head.x, head.z)) { showMessage('Укрытие!', 0.9); return; }
-  if (playerGuardsAgainst(g)) { sfx('block', g.root.position.x, g.root.position.z); haptic('left', 1, 150); showMessage('Блок!', 0.8); return; }
-  if (dist < 40) hurtPlayer(1);
+  if (coverBlocks(from.x, from.z, hd.x, hd.z)) { msgTo(P, 'Укрытие!', 0.9); return; }
+  if (playerGuardsAgainst(g, P)) { sfx('block', g.root.position.x, g.root.position.z); hapticTo(P, 'left', 1, 150); msgTo(P, 'Блок!', 0.8); return; }
+  if (dist < 40) hurtPlayer(1, P);
 }
 
 function killEnemy(g) {
@@ -1216,7 +1268,7 @@ function igniteEnemy(g, secs) {
   g.burn = Math.max(g.burn, secs); g.burnSfx = 0;
 }
 
-function damageEnemy(g, dmgRaw, W = {}) {
+function damageEnemy(g, dmgRaw, W = {}, from = head) {
   const D = DIFF[state.diff] || DIFF.mega;
   let dmg = dmgRaw * (g.boss ? state.stats.bossDmg : 1);
   if (g.vuln > 0) dmg *= 1.3;
@@ -1244,7 +1296,7 @@ function damageEnemy(g, dmgRaw, W = {}) {
     const ci = W.elem === 'fire' ? 0 : W.elem === 'ice' ? 1 : W.elem === 'wind' ? 2 : W.elem === 'hammer' ? 3 : 4;
     fxSpark(px, py, pz, ci, W.elem ? 12 : 7, 3, 6);
   }
-  haptic('right', 0.9, 120);
+  if (from === head) haptic('right', 0.9, 120);
   g.flashT = 0.12;
 
   // --- стихии
@@ -1275,7 +1327,7 @@ function damageEnemy(g, dmgRaw, W = {}) {
   if (guarded) { drawHud(); return; }
 
   // --- отбрасывание (ВЕТЕР отбрасывает далеко и сбивает с ног)
-  tmp.subVectors(g.root.position, head); tmp.y = 0; tmp.normalize();
+  tmp.subVectors(g.root.position, from); tmp.y = 0; tmp.normalize();
   const resist = (g.boss ? 0.35 : 1) / Math.max(1, g.scale * 0.8);
   let kv = (W.elem === 'wind' ? 12 : W.elem === 'hammer' ? 6 : 2.2) * resist * (wasFrozen ? 0.25 : 1);
   g.kv.addScaledVector(tmp, kv);
@@ -1301,7 +1353,7 @@ function damageEnemy(g, dmgRaw, W = {}) {
     g.st = 'recover'; g.t = -0.3; g.resolved = true; g.combo = 0;
     g.stun = W.stun || (g.boss ? 0.2 : 0.45);
   } else if (g.st === 'chase' && g.stun <= 0) {
-    tmp.subVectors(head, g.root.position); tmp.y = 0;
+    tmp.subVectors(from, g.root.position); tmp.y = 0;
     if (tmp.length() < g.reach + 0.9 && Math.random() < D.counter) {     // мгновенная контратака
       g.st = 'windup'; g.t = g.spec.windup * g.windMul * 0.5; g.resolved = false; g.combo = D.combo;
       sfx('voice', px, pz, { t: g.type, k: 'atk' });
@@ -1323,7 +1375,7 @@ function updateMelee(dt) {
 
   if (swordSpeed > 2.0 && !swinging) { swinging = true; sfx('swing', undefined, undefined, { s: Math.min(1, swordSpeed / 9), e: W.elem }); }
   if (swordSpeed < 1.0) swinging = false;
-  if (swingCd > 0 || swordSpeed < W.speedMin) return;
+  if (CLIENT || swingCd > 0 || swordSpeed < W.speedMin) return;
 
   for (const g of state.enemies) {
     if (g.dead) continue;
@@ -1333,6 +1385,28 @@ function updateMelee(dt) {
       if (Math.hypot(p.x - g.root.position.x, p.z - g.root.position.z) < rr && p.y > 0.05 && p.y < hh) {
         damageEnemy(g, clamp((swordSpeed - 1.5) * 14, 8, 60) * W.dmg, W);
         swingCd = W.cd;
+        return;
+      }
+    }
+  }
+}
+
+// удар второго игрока: клиент присылает положение клинка и скорость, урон считает хост
+function updateRemoteMelee(dt) {
+  const P = state.p2;
+  if (!P || P.down || state.mode !== 'play') return;
+  P.swingCd -= dt;
+  if (performance.now() / 1000 - P.t > 0.3) P.speed = 0;
+  const W = WEAPONS[P.weapon];
+  if (!W || W.kind !== 'melee' || P.swingCd > 0 || P.speed < W.speedMin) return;
+  for (const g of state.enemies) {
+    if (g.dead) continue;
+    const rr = g.spec.hitR * g.scale;
+    const hh = g.spec.height * g.scale + 0.2;
+    for (const p of [P.tip, P.mid]) {
+      if (Math.hypot(p.x - g.root.position.x, p.z - g.root.position.z) < rr && p.y > 0.05 && p.y < hh) {
+        damageEnemy(g, clamp((P.speed - 1.5) * 14, 8, 60) * W.dmg, W, P.head);
+        P.swingCd = W.cd;
         return;
       }
     }
@@ -1403,9 +1477,15 @@ function fireArrow(c) {
   if (vrActive) { holder.getWorldPosition(o); holder.getWorldQuaternion(q); dir.set(0, 0, -1).applyQuaternion(q); }
   else { camera.getWorldPosition(o); camera.getWorldDirection(dir); }
   o.addScaledVector(dir, 0.5);
+  if (CLIENT) {                                  // стрелу создаёт хост
+    if (netClient) netClient.send({ t: 'shoot', o: [r2(o.x), r2(o.y), r2(o.z)], d: [r3(dir.x), r3(dir.y), r3(dir.z)], c: r2(c) });
+    A.play('bow', undefined, undefined, { c });
+    haptic('right', 0.7, 80);
+    return;
+  }
   const m = makeArrowMesh();
   m.position.copy(o);
-  state.arrows.push({ m, v: dir.multiplyScalar(16 + c * 20), life: 4, dmg: 10 + c * 34 });
+  state.arrows.push({ m, v: dir.multiplyScalar(16 + c * 20), life: 4, dmg: 10 + c * 34, from: head });
   sfx('bow', undefined, undefined, { c });
   haptic('right', 0.7, 80);
 }
@@ -1433,7 +1513,7 @@ function updateArrows(dt) {
         if (g.dead) continue;
         const p = a.m.position;
         if (Math.hypot(p.x - g.root.position.x, p.z - g.root.position.z) < g.spec.hitR * g.scale + 0.1 && p.y < g.spec.height * g.scale + 0.2) {
-          damageEnemy(g, a.dmg, { knock: 0.4 });
+          damageEnemy(g, a.dmg, { knock: 0.4 }, a.from || head);
           sfx('arrowHit', p.x, p.z);
           done = true;
           break;
@@ -1481,6 +1561,10 @@ function updateEnemy(g, dt, time) {
     if (g.hp <= 0) { killEnemy(g); poseEnemy(g, time); return; }
   }
   g.walk = 0;
+  const tgt = pickTarget(g);
+  if (!tgt) { g.armAngle = ARM_IDLE; poseEnemy(g, time); return; }       // все игроки повержены
+  curP = tgt;
+  const T = posOf(tgt), pSpeed = playerSpeed(tgt);
   if (g.freeze > 0) {                                                      // заморожен: не двигается и не атакует
     g.freeze -= dt; g.warn = 0;
     if (g.freeze <= 0) { sfx('shatter', g.root.position.x, g.root.position.z); fxSpark(g.root.position.x, 1.0 * g.scale, g.root.position.z, 1, 14, 3, 3); g.st = 'chase'; g.t = 0; }
@@ -1488,7 +1572,7 @@ function updateEnemy(g, dt, time) {
     return;
   }
 
-  tmp.subVectors(head, g.root.position); tmp.y = 0;
+  tmp.subVectors(T, g.root.position); tmp.y = 0;
   const dist = tmp.length();
   const fwd = tmp.clone().normalize();
   let dy = Math.atan2(tmp.x, tmp.z) - g.root.rotation.y;
@@ -1521,7 +1605,7 @@ function updateEnemy(g, dt, time) {
         if (dist < g.reach + 0.8) { g.root.position.addScaledVector(fwd, -speed * 0.35 * dt); g.walk = 1; }
         break;
       }
-      if (g.guardChance > 0 && g.guardCd <= 0 && swordSpeed > 3 && dist < g.reach + 1.6 && Math.random() < g.guardChance * (state.diff === 'mega' ? 1.5 : state.diff === 'easy' ? 0.3 : 1) * dt * 6) {
+      if (g.guardChance > 0 && g.guardCd <= 0 && pSpeed > 3 && dist < g.reach + 1.6 && Math.random() < g.guardChance * (state.diff === 'mega' ? 1.5 : state.diff === 'easy' ? 0.3 : 1) * dt * 6) {
         g.guardT = 0.75; g.guardCd = 1.9;
         sfx('clang', g.root.position.x, g.root.position.z, { p: 0.9 });
         break;
@@ -1537,7 +1621,7 @@ function updateEnemy(g, dt, time) {
         sfx('voice', g.root.position.x, g.root.position.z, { t: g.type, k: 'alert' });
         break;
       }
-      if (D.dodge > 0 && swordSpeed > 4.5 && dist < g.reach + 1.8 && g.dodgeCd <= 0 && Math.random() < D.dodge * dt * 5) {
+      if (D.dodge > 0 && pSpeed > 4.5 && dist < g.reach + 1.8 && g.dodgeCd <= 0 && Math.random() < D.dodge * dt * 5) {
         g.kv.addScaledVector(perp, g.strafe * 6 * (g.boss ? 0.5 : 1)); g.dodgeCd = 1.5;
         g.strafe = -g.strafe;
       }
@@ -1623,12 +1707,13 @@ function separateEnemies() {
   }
 }
 
+const nearP2 = (pos, r) => !!state.p2 && !state.p2.down && Math.hypot(state.p2.head.x - pos.x, state.p2.head.z - pos.z) < r;
 function updatePickup(dt, time) {
   const p = state.pickup;
   if (!p) return;
   if (p.id === 'gate') {
     p.obj.userData.portal.material.opacity = 0.45 + 0.15 * Math.sin(time * 4);
-    if (Math.hypot(head.x - p.obj.position.x, head.z - p.obj.position.z) < 1.0) enterTower();
+    if (Math.hypot(head.x - p.obj.position.x, head.z - p.obj.position.z) < 1.0 || nearP2(p.obj.position, 1.0)) enterTower();
     return;
   }
   p.obj.position.y = 1.0 + Math.sin(time * 3) * 0.06;
@@ -1637,6 +1722,7 @@ function updatePickup(dt, time) {
   if (vrActive) {
     for (const gr of grips) { gr.getWorldPosition(tmp); if (tmp.distanceTo(p.obj.position) < 0.4) { taken = true; break; } }
   } else if (Math.hypot(head.x - p.obj.position.x, head.z - p.obj.position.z) < 1.3) taken = true;
+  if (!taken && nearP2(p.obj.position, 1.3)) taken = true;
   if (!taken) return;
 
   const id = p.id;
@@ -1805,21 +1891,60 @@ const G = {
 };
 let avatar = null, avWeapon = null, avShield = null, avWid = '';
 
-function ensureAvatar() {
-  if (avatar) return;
-  avatar = new THREE.Group();
+function buildKnight(tunic) {
+  const g = new THREE.Group();
   const steel = new THREE.MeshStandardMaterial({ color: 0x8a96a8, metalness: 0.7, roughness: 0.4 });
-  const blue = new THREE.MeshStandardMaterial({ color: 0x2c4f9e, roughness: 0.6 });
-  const mk = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); avatar.add(m); return m; };
-  avatar.userData.headMesh = mk(new THREE.SphereGeometry(0.17, 12, 10), steel, 0, 0, 0);
+  const cloth = new THREE.MeshStandardMaterial({ color: tunic, roughness: 0.6 });
+  const mk = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); g.add(m); return m; };
+  g.userData.headMesh = mk(new THREE.SphereGeometry(0.17, 12, 10), steel, 0, 0, 0);
   mk(new THREE.BoxGeometry(0.2, 0.03, 0.04), new THREE.MeshBasicMaterial({ color: 0x111122 }), 0, 0.02, -0.15);
-  mk(new THREE.CapsuleGeometry(0.2, 0.45, 4, 10), blue, 0, -0.55, 0);
+  mk(new THREE.CapsuleGeometry(0.2, 0.45, 4, 10), cloth, 0, -0.55, 0);
   mk(new THREE.CylinderGeometry(0.08, 0.07, 0.6, 8), steel, -0.1, -1.2, 0);
   mk(new THREE.CylinderGeometry(0.08, 0.07, 0.6, 8), steel, 0.1, -1.2, 0);
-  avatar.visible = false;
+  g.visible = false;
+  return g;
+}
+function ensureAvatar() {
+  if (avatar) return;
+  avatar = buildKnight(0x2c4f9e);
   scene.add(avatar);
   avWeapon = new THREE.Group(); scene.add(avWeapon);
   avShield = makeShield(); scene.add(avShield);
+}
+
+// второй игрок (красный рыцарь): его видят хост и зрители
+let av2 = null;
+function ensureAv2() {
+  if (av2) return av2;
+  av2 = { g: buildKnight(0xa02a2a), wp: new THREE.Group(), sh: makeShield(), wid: '', yaw: 0, init: false };
+  scene.add(av2.g, av2.wp, av2.sh);
+  return av2;
+}
+function hideAv2() { if (av2) { av2.g.visible = false; av2.wp.visible = false; av2.sh.visible = false; av2.init = false; } }
+// a = [headPose, weaponPose, shieldPose, weaponId]; dt — для сглаживания
+function poseAv2(a, dt) {
+  const v = ensureAv2();
+  const [hp, swp, shp, w] = a;
+  if (!hp) return;
+  const k = v.init ? 1 - Math.exp(-dt * 14) : 1;
+  if (w !== v.wid && WEAPONS[w]) {
+    v.wid = w;
+    while (v.wp.children.length) { const c = v.wp.children[0]; v.wp.remove(c); disposeTree(c); }
+    v.wp.userData.model = makeWeaponModel(w);
+    v.wp.add(v.wp.userData.model);
+  }
+  const hq = new THREE.Quaternion(hp[3], hp[4], hp[5], hp[6]);
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(hq);
+  let d = Math.atan2(f.x, f.z) - v.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+  v.yaw = v.init ? v.yaw + d * (1 - Math.exp(-dt * 3)) : Math.atan2(f.x, f.z);
+  v.g.position.lerp(new THREE.Vector3(hp[0], hp[1], hp[2]), k);
+  v.g.rotation.y = v.yaw + Math.PI;
+  const sp = (obj, p) => { if (!p) return; obj.position.lerp(new THREE.Vector3(p[0], p[1], p[2]), k); obj.quaternion.slerp(new THREE.Quaternion(p[3], p[4], p[5], p[6]), k); };
+  sp(v.wp, swp); sp(v.sh, shp);
+  v.g.visible = true; v.wp.visible = true;
+  v.sh.visible = !(WEAPONS[w] && WEAPONS[w].twoHanded);
+  if (v.wp.userData.model && v.wp.userData.model.userData.tick) v.wp.userData.model.userData.tick(performance.now() / 1000, 0.2);
+  v.init = true;
 }
 function setAvatarWeapon(id) {
   if (id === avWid || !WEAPONS[id]) return;
@@ -1851,6 +1976,9 @@ function applyEvent(ev) {
   if (name === 'msg') { showMessage(arg.t, arg.s, true); return; }
   if (name === 'say') { showMessage(arg.t, 3.6, true); speak(arg.t); A.play('princess'); return; }
   if (name === 'spark') { spark(x, arg.y, z, arg.c, arg.n, arg.s, arg.g); return; }
+  if (name === 'm2') { if (CLIENT) showMessage(arg.t, arg.s, true); return; }
+  if (name === 'h2') { if (CLIENT) haptic(arg.hand, arg.s, arg.ms); return; }
+  if (name === 'p2hurt') { if (CLIENT) { flashT = 0.5; A.play('hurt'); haptic('left', 1, 200); haptic('right', 1, 200); } return; }
   A.play(name, x === null ? undefined : x, z === null ? undefined : z, arg || undefined);
 }
 
@@ -1862,6 +1990,14 @@ function applySnapshot(s) {
   G.h = s.h; G.sw = s.sw; G.sh = s.sh;
   G.hp = s.hp; G.mh = s.mh; G.bp = s.bp; G.mode = s.md; G.tw = s.tw || 0;
   state.hp = s.hp; state.stats.maxHp = s.mh;
+  G.a2 = s.a2 || null; G.hp2 = s.hp2; G.wl = s.wl;
+  if (CLIENT) {                                   // у второго игрока свои сердца и щит
+    state.hp = s.hp2 === undefined ? s.hp : s.hp2;
+    state.guard = s.g2 || 0; state.guardBroken = s.gb2 || 0; state.stats.guardMax = s.mg || 100;
+    if (s.wl) state.stats.weapons = s.wl;
+    state.mode = s.md;
+    if (s.rs !== G.rs) { G.rs = s.rs; rig.position.set(0.8, 0, s.lv === TOWER_LV ? 3.6 : 5); rig.rotation.set(0, 0, 0); }
+  }
   ensureAvatar();
   if (s.w !== G.w) { G.w = s.w; setAvatarWeapon(s.w); }
   avatar.visible = true;
@@ -1946,9 +2082,11 @@ function guestFrame(dt, time) {
   };
   setPose(avWeapon, G.sw);
   setPose(avShield, G.sh);
+  if (G.a2 && !CLIENT) poseAv2(G.a2, dt); else if (!CLIENT) hideAv2();
   avShield.visible = !(G.w && WEAPONS[G.w] && WEAPONS[G.w].twoHanded);
   if (avWeapon.userData.model && avWeapon.userData.model.userData.tick) avWeapon.userData.model.userData.tick(time, 0.2);
 
+  if (CLIENT) { G.snapNext = false; return; }   // у второго игрока своя камера
   const target = new THREE.Vector3(avatar.position.x, avatar.position.y - 0.2, avatar.position.z);
   if (G.view === 'first') {
     camera.position.lerp(avatar.position, first ? 1 : 1 - Math.exp(-dt * 10));
@@ -1971,10 +2109,13 @@ function setGuestView(v) {
 }
 
 function startGuestMode() {
+  document.body.classList.remove('menu');
   document.body.classList.add('guest');
-  const overlay = $('gOverlay'), status = $('gStatus');
+  const overlay = $('gOverlay'), status = $('gStatus'), go = $('gStart');
   overlay.style.display = 'flex';
-  $('gStart').addEventListener('click', () => { A.unlock(); overlay.style.display = 'none'; });
+  go.disabled = true;
+  $('gText').textContent = 'Подключаемся к игроку…';
+  go.addEventListener('click', () => { A.unlock(); overlay.style.display = 'none'; });
   $('vFollow').addEventListener('click', () => setGuestView('follow'));
   $('vFirst').addEventListener('click', () => setGuestView('first'));
   $('vFree').addEventListener('click', () => setGuestView('free'));
@@ -1984,13 +2125,95 @@ function startGuestMode() {
   });
   status.textContent = 'Подключение к игроку ' + WATCH + '…';
   const texts = {
-    open: 'Подключено — смотришь игру', closed: 'Игрок вышел. Обнови страницу, чтобы подключиться снова',
-    nohost: 'Игрок с кодом ' + WATCH + ' не в сети', timeout: 'Не удалось подключиться (сеть блокирует соединение?)', error: 'Ошибка соединения',
+    open: 'Подключено', wait: 'Игрок ещё не начал игру — ждём…', start: 'Подключено — смотришь игру',
+    closed: 'Игрок вышел. Обнови страницу, чтобы подключиться снова',
+    nohost: 'Игрок с кодом ' + WATCH + ' ещё не создал игру или не в сети', timeout: 'Не удалось подключиться (сеть блокирует соединение?)', error: 'Ошибка соединения',
   };
   NET.startGuest(WATCH, {
+    role: 'spec',
     onData: (d) => { try { applySnapshot(d); } catch (e) { console.error(e); } },
-    onStatus: (st) => { G.status = st; status.textContent = texts[st] || st; },
+    onStatus: (st) => {
+      G.status = st; status.textContent = texts[st] || st;
+      if (st === 'wait') { go.disabled = true; $('gText').textContent = 'Игрок ещё не начал игру. Как только он нажмёт «Начать», ты сможешь смотреть.'; }
+      if (st === 'start') { go.disabled = false; $('gText').textContent = 'Игра началась! Нажми, чтобы включить звук и смотреть.'; }
+      if (st === 'nohost' || st === 'timeout' || st === 'error' || st === 'closed') $('gText').textContent = texts[st];
+    },
   }).catch(() => { status.textContent = 'Не удалось загрузить модуль связи'; });
+}
+
+// ---------------------------------------------------------------- ВТОРОЙ ИГРОК (клиент)
+let netClient = null;
+function startClientMode() {
+  document.body.classList.remove('menu');
+  document.body.classList.add('client');
+  state.mode = 'wait';
+  equip('sword');
+  const overlay = $('gOverlay'), status = $('gStatus'), go = $('gStart');
+  overlay.style.display = 'flex';
+  $('gOverlay').querySelector('h2').textContent = 'Мультиплеер · Игрок 2';
+  go.disabled = true; go.textContent = '▶ В бой';
+  $('gText').textContent = 'Подключаемся к комнате…';
+  go.addEventListener('click', () => { A.unlock(); overlay.style.display = 'none'; });
+  window.addEventListener('keydown', (e) => { if (e.code === 'KeyM') toggleSound(); });
+  const texts = {
+    open: 'Подключено', wait: 'Ждём, пока хозяин начнёт игру…', start: 'Игра началась',
+    full: 'В комнате уже есть второй игрок', closed: 'Хозяин вышел. Обнови страницу',
+    nohost: 'Комната ' + JOIN + ' не найдена — хозяин должен создать её', timeout: 'Не удалось подключиться (сеть блокирует соединение?)', error: 'Ошибка соединения',
+  };
+  NET.startGuest(JOIN, {
+    role: 'p2',
+    onData: (d) => { try { applySnapshot(d); } catch (e) { console.error(e); } },
+    onStatus: (st) => {
+      status.textContent = texts[st] || st;
+      if (st === 'wait') { go.disabled = true; $('gText').textContent = 'Ты в комнате! Ждём, пока хозяин нажмёт «Начать игру».'; }
+      if (st === 'start') { go.disabled = false; $('gText').textContent = 'Игра началась! Нажми «В бой», затем «Enter VR» (если ты в шлеме).'; }
+      if (['full', 'closed', 'nohost', 'timeout', 'error'].includes(st)) { go.disabled = true; $('gText').textContent = texts[st]; }
+    },
+  }).then((api) => { netClient = api; }).catch(() => { status.textContent = 'Не удалось загрузить модуль связи'; });
+}
+
+let inTimer = 0;
+function clientSend(dt) {
+  if (!netClient) return;
+  inTimer -= dt;
+  if (inTimer > 0) return;
+  inTimer = 1 / 30;
+  netClient.send({
+    t: 'in', h: pose(camera), sw: pose(holder), sh: pose(shield),
+    tp: [r2(tipPos.x), r2(tipPos.y), r2(tipPos.z)], md: [r2(midPos.x), r2(midPos.y), r2(midPos.z)],
+    sp: r2(swordSpeed), w: state.weapon, vr: vrActive ? 1 : 0, blk: blocking ? 1 : 0,
+  });
+}
+
+function clientFrame(dt, time) {
+  if (CLIENT) { clientFrame(dt, time); renderer.render(scene, camera); return; }
+  if (vrActive) updateVR(dt); else updateDesktop(dt);
+  clampRig();
+  camera.getWorldPosition(head);
+  if (weaponModel) {
+    if (weaponModel.scale.x < 1) weaponModel.scale.setScalar(Math.min(1, weaponModel.scale.x + dt * 5));
+    if (weaponModel.userData.tick) weaponModel.userData.tick(time, clamp(swordSpeed / 8, 0, 1));
+  }
+  updateEnvLive(dt, time);
+  const playing = state.mode === 'play' && G.lv >= 0;
+  if (playing) { if (WEAPONS[state.weapon].kind === 'bow') updateBow(dt); else updateMelee(dt); }
+  else if (holder.userData.tip) holder.userData.tip.getWorldPosition(prevTip);
+  guestFrame(dt, time);
+  if (G.flame === null) flameG.visible = false;
+  updateSparks(dt);
+  if (flashT > 0) { flashT -= dt; flash.material.opacity = Math.max(0, flashT) * 0.9; } else flash.material.opacity = 0;
+  updateMessage(dt);
+  A.music(state.enemies.some((e) => !e.dead) ? 'battle' : 'calm');
+  clientSend(dt);
+  hudTimer -= dt;
+  if (hudTimer <= 0) {
+    hudTimer = 0.2;
+    hpEl.textContent = '♥'.repeat(Math.max(0, state.hp)) + '♡'.repeat(Math.max(0, state.stats.maxHp - state.hp));
+    foeEl.textContent = foeText(state.enemies, G.bp);
+    lvlEl.textContent = G.lv === TOWER_LV ? 'Башня дракона' : G.lv >= 0 ? 'Уровень ' + (G.lv + 1) + ' / ' + LEVELS.length + ' · ' + LEVELS[G.lv].name : '';
+    wpnEl.textContent = 'Оружие: ' + WEAPONS[state.weapon].name;
+    if (vrActive) drawHud();
+  }
 }
 
 // ---------------------------------------------------------------- ТРАНСЛЯЦИЯ (хост)
@@ -2015,6 +2238,9 @@ function buildSnapshot() {
   return {
     s: seq++, lv: state.inTower ? TOWER_LV : state.level, md: state.mode, hp: state.hp, mh: state.stats.maxHp, w: state.weapon, bp: state.bossPending ? 1 : 0,
     h: pose(camera), sw: pose(holder), sh: pose(shield),
+    rs: state.rs, wl: state.stats.weapons, mg: state.stats.guardMax,
+    hp2: state.p2 ? state.p2.hp : undefined, g2: state.p2 ? Math.round(state.p2.guard) : 0, gb2: state.p2 ? state.p2.guardBroken : 0,
+    a2: state.p2 && state.p2.hq ? [state.p2.hq, state.p2.swq, state.p2.shq, state.p2.weapon] : null,
     en, bt,
     pk: state.pickup ? [state.pickup.id, r2(state.pickup.obj.position.x), r2(state.pickup.obj.position.z)] : null,
     ar: state.arrows.map((a) => [r2(a.m.position.x), r2(a.m.position.y), r2(a.m.position.z), r2(a.v.x * 0.05), r2(a.v.y * 0.05), r2(a.v.z * 0.05)]),
@@ -2030,17 +2256,65 @@ function netUpdate(dt) {
   try { host.send(buildSnapshot()); } catch (e) { /* ignore */ }
 }
 
+// кто подключён к хосту: зрители и второй игрок
+function onPeople(c) {
+  const had = !!state.p2;
+  if (c.p2 > 0 && !state.p2) state.p2 = newP2();
+  if (c.p2 === 0 && state.p2) { state.p2 = null; hideAv2(); }
+  if (state.p2 && !had && state.started) showMessage('Игрок 2 подключился!', 2.5);
+  if (!state.p2 && had && state.started) showMessage('Игрок 2 вышел', 2.5);
+  const v = $('viewers'); if (v) v.textContent = 'Зрителей: ' + c.spec + (c.p2 ? ' · Игрок 2 в игре' : '');
+  const dot = $('p2dot'), txt = $('p2txt'), go = $('lobbyGo'), sp = $('lobbySpec');
+  if (dot) dot.classList.toggle('on', c.p2 > 0);
+  if (txt) txt.textContent = c.p2 > 0 ? 'Игрок 2: подключён!' : 'Игрок 2: ждём…';
+  if (go) go.disabled = c.p2 === 0;
+  if (sp) sp.textContent = 'Зрителей в ожидании: ' + c.spec;
+}
+
+// сообщения второго игрока
+function handleP2(m) {
+  const P = state.p2;
+  if (!P || !m) return;
+  if (m.t === 'in') {
+    if (!m.h || !m.sh || !m.tp) return;
+    P.hq = m.h; P.swq = m.sw; P.shq = m.sh;
+    P.head.set(m.h[0], m.h[1], m.h[2]);
+    P.shieldPos.set(m.sh[0], m.sh[1], m.sh[2]);
+    P.tip.set(m.tp[0], m.tp[1], m.tp[2]); P.mid.set(m.md[0], m.md[1], m.md[2]);
+    P.speed = Number(m.sp) || 0;
+    P.weapon = WEAPONS[m.w] ? m.w : 'sword';
+    P.vr = !!m.vr; P.blk = !!m.blk;
+    P.t = performance.now() / 1000;
+  } else if (m.t === 'shoot' && state.mode === 'play' && !P.down && m.o && m.d) {
+    const c = clamp(Number(m.c) || 0, 0, 1);
+    const mm = makeArrowMesh();
+    mm.position.set(m.o[0], m.o[1], m.o[2]);
+    tmp.set(m.d[0], m.d[1], m.d[2]).normalize();
+    tmp2.copy(mm.position).add(tmp); mm.lookAt(tmp2);
+    scene.add(mm);
+    state.arrows.push({ m: mm, v: tmp.clone().multiplyScalar(16 + c * 20), life: 4, dmg: 10 + c * 34, from: P.head });
+    sfx('bow', m.o[0], m.o[2], { c });
+  }
+}
+
+async function ensureHost(started) {
+  if (host) return host;
+  host = await NET.startHost({ onPeople, onP2Data: handleP2, started, onError: () => { host = null; } });
+  return host;
+}
+
+function fillShareBox() {
+  if (!host || !host.code) return;
+  $('shareLink').value = window.location.origin + window.location.pathname + '?watch=' + host.code;
+  $('shareCode').textContent = host.code;
+}
+
 async function startSharing() {
   const btn = $('shareBtn'), box = $('shareBox');
   btn.disabled = true; btn.textContent = 'Подключение…';
   try {
-    host = await NET.startHost({
-      onCount: (n) => { $('viewers').textContent = 'Зрителей: ' + n; },
-      onError: () => { btn.textContent = '👁 Не удалось, повторить'; btn.disabled = false; },
-    });
-    const link = window.location.origin + window.location.pathname + '?watch=' + host.code;
-    $('shareLink').value = link;
-    $('shareCode').textContent = host.code;
+    await ensureHost(true);
+    fillShareBox();
     box.style.display = 'block';
     btn.textContent = '👁 Приглашение готово';
     btn.disabled = false;
@@ -2053,7 +2327,7 @@ async function startSharing() {
 
 function wireHostUi() {
   $('shareBtn').addEventListener('click', () => {
-    if (host && host.code) { const b = $('shareBox'); b.style.display = b.style.display === 'block' ? 'none' : 'block'; } else startSharing();
+    if (host && host.code) { fillShareBox(); const b = $('shareBox'); b.style.display = b.style.display === 'block' ? 'none' : 'block'; } else startSharing();
   });
   $('soundBtn').addEventListener('click', toggleSound);
   const diffBtn = $('diffBtn');
@@ -2121,6 +2395,7 @@ renderer.setAnimationLoop(() => {
   const playing = state.mode === 'play';
   if (playing) {
     if (WEAPONS[state.weapon].kind === 'bow') updateBow(dt); else updateMelee(dt);
+    updateRemoteMelee(dt);
   } else if (holder.userData.tip) holder.userData.tip.getWorldPosition(prevTip);
 
   for (const g of state.enemies) { if (playing || g.dead) updateEnemy(g, dt, time); }
@@ -2153,6 +2428,7 @@ renderer.setAnimationLoop(() => {
     if (state.flame.t <= 0) { state.flame = null; flameG.visible = false; }
     else placeFlame(mouthPos(state.flame.src, tmp), state.flame.to, time);
   }
+  if (state.p2 && state.p2.hq) poseAv2([state.p2.hq, state.p2.swq, state.p2.shq, state.p2.weapon], dt);
   updateSparks(dt);
   if (flashT > 0) { flashT -= dt; flash.material.opacity = Math.max(0, flashT) * 0.9; } else flash.material.opacity = 0;
   updateMessage(dt);
@@ -2170,20 +2446,12 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera);
 });
 
-// ---------------------------------------------------------------- старт
-(function start() {
-  window.__kd = { state, rig, camera, startSharing, applySnapshot, G, equip, bowStart, bowRelease, cycleWeapon };   // для отладки и тестов
-  if (GUEST) { startGuestMode(); return; }
-  wireHostUi();
-  const raw = params.get('level');
-  const param = raw === 'tower' ? 9 : parseInt(raw, 10);
-  if (param >= 1 && param <= LEVELS.length + 1) {
-    state.level = Math.min(param, LEVELS.length) - 1;
-    state.got = LEVELS.slice(0, param - 1).map((l) => l.reward).filter((id) => REWARDS[id] && id !== 'gate');
-    loadLevel(state.level);
-    if (param === LEVELS.length + 1) enterTower();
-    return;
-  }
+// ---------------------------------------------------------------- меню и старт
+function beginGame() {
+  document.body.classList.remove('menu');
+  state.started = true;
+  A.unlock();
+  if (host && !host.started) host.start();        // зрители и второй игрок входят только теперь
   const save = loadSave();
   if (save) {
     state.level = save.level;
@@ -2193,4 +2461,69 @@ renderer.setAnimationLoop(() => {
     state.level = 0; state.got = [];
     loadLevel(0, 'Славный рыцарь, спаси принцессу!\nУровень 1: ' + LEVELS[0].name);
   }
+}
+
+function wireMenu() {
+  const show = (id) => document.querySelectorAll('#menu .screen').forEach((el) => el.classList.toggle('show', el.id === 'sc-' + id));
+  document.querySelectorAll('#menu [data-go]').forEach((b) => b.addEventListener('click', () => show(b.dataset.go)));
+  const clean = (id) => $(id).value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const diffBtn = $('mDiff');
+  const showDiff = () => { diffBtn.textContent = '⚔ Сложность: ' + DIFF[state.diff].name.toUpperCase(); };
+  showDiff();
+  diffBtn.addEventListener('click', () => {
+    const order = ['easy', 'normal', 'mega'];
+    state.diff = order[(order.indexOf(state.diff) + 1) % 3];
+    try { localStorage.setItem('kd_diff', state.diff); } catch (e) { /* ignore */ }
+    showDiff();
+  });
+  $('mSound').addEventListener('click', toggleSound);
+  $('mStart').addEventListener('click', () => { A.unlock(); show('role'); });
+  $('rPlayer').addEventListener('click', beginGame);
+  $('rSpec').addEventListener('click', () => show('watch'));
+  $('rMulti').addEventListener('click', () => show('multi'));
+  $('mWatchGo').addEventListener('click', () => { const c = clean('mWatchCode'); if (c) window.location.search = '?watch=' + c; });
+  $('mJoin').addEventListener('click', () => show('join'));
+  $('mJoinGo').addEventListener('click', () => { const c = clean('mJoinCode'); if (c) window.location.search = '?join=' + c; });
+  $('mCreate').addEventListener('click', async () => {
+    show('lobby');
+    $('lobbyHint').textContent = 'Создаём комнату…';
+    $('lobbyGo').disabled = true;
+    try {
+      await ensureHost(false);
+      $('lobbyCode').textContent = host.code;
+      $('lobbyLink').value = window.location.origin + window.location.pathname + '?join=' + host.code;
+      $('lobbyHint').textContent = 'Отправь другу код или ссылку. Когда он войдёт, нажми «Начать игру».';
+      onPeople(host.counts());
+    } catch (e) {
+      $('lobbyHint').textContent = 'Не удалось создать комнату (нет связи?). Попробуй ещё раз.';
+    }
+  });
+  $('lobbyCopy').addEventListener('click', () => {
+    const inp = $('lobbyLink');
+    try { navigator.clipboard.writeText(inp.value); $('lobbyCopy').textContent = 'Скопировано ✓'; } catch (e) { if (inp.select) inp.select(); }
+    setTimeout(() => { $('lobbyCopy').textContent = 'Скопировать ссылку'; }, 1800);
+  });
+  $('lobbyGo').addEventListener('click', beginGame);
+  $('lobbyCancel').addEventListener('click', () => show('multi'));
+}
+
+(function start() {
+  window.__kd = { state, rig, camera, startSharing, applySnapshot, G, equip, bowStart, bowRelease, cycleWeapon, beginGame };   // для отладки и тестов
+  if (GUEST) { startGuestMode(); return; }
+  if (CLIENT) { startClientMode(); return; }
+  wireHostUi();
+  const raw = params.get('level');
+  const param = raw === 'tower' ? 9 : parseInt(raw, 10);
+  if (param >= 1 && param <= LEVELS.length + 1) {      // отладка: сразу на нужный уровень, без меню
+    document.body.classList.remove('menu');
+    state.started = true;
+    state.level = Math.min(param, LEVELS.length) - 1;
+    state.got = LEVELS.slice(0, param - 1).map((l) => l.reward).filter((id) => REWARDS[id] && id !== 'gate');
+    loadLevel(state.level);
+    if (param === LEVELS.length + 1) enterTower();
+    return;
+  }
+  state.mode = 'menu';                                // за меню — живая деревня
+  buildEnv(LEVELS[0]);
+  wireMenu();
 })();

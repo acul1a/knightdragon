@@ -26,6 +26,33 @@
     #gOverlay { position: fixed; inset: 0; background: rgba(8,10,22,.82); display: none; align-items: center; justify-content: center; flex-direction: column; gap: 14px; text-align: center; padding: 20px; }
     #gOverlay h2 { margin: 0; font-size: 24px; }
     #gOverlay p { margin: 0; opacity: .85; max-width: 420px; }
+    #menu { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; text-align: center; padding: 16px; box-sizing: border-box;
+            background: radial-gradient(ellipse at 50% 30%, rgba(40,52,110,.82), rgba(8,10,22,.94)); }
+    body.menu #menu { display: flex; }
+    body.menu #ui, body.menu #msg, body.menu #VRButton { display: none !important; }
+    body.client #tools, body.client #shareBox, body.client #watchBox { display: none !important; }
+    body.client #gStatus { display: block; }
+    #gStart:disabled { opacity: .45; cursor: default; }
+    body.menu canvas ~ button, body.menu button[style*="position: absolute"] { z-index: 10; }
+    .mbox { width: min(440px, 100%); }
+    .mtitle { margin: 0 0 22px; font-size: 40px; line-height: 1.05; letter-spacing: 1px; text-shadow: 0 3px 14px #000; }
+    .mtitle small { display: block; font-size: 22px; color: #ffd24a; letter-spacing: 3px; margin-top: 6px; }
+    .screen { display: none; flex-direction: column; gap: 10px; align-items: stretch; }
+    .screen.show { display: flex; }
+    .mbtn { background: linear-gradient(#3a4a96, #26336a); color: #fff; border: 1px solid #7a8be0; border-radius: 12px; padding: 14px 18px; font-size: 18px; cursor: pointer; text-align: left; }
+    .mbtn:hover { background: linear-gradient(#4a5cb8, #31418a); }
+    .mbtn.big { text-align: center; font-size: 24px; padding: 18px; background: linear-gradient(#c8902a, #8a5a14); border-color: #ffd24a; }
+    .mbtn.big:hover { background: linear-gradient(#e0a838, #a06a1a); }
+    .mbtn small { display: block; font-size: 12.5px; opacity: .75; margin-top: 3px; }
+    .mbtn:disabled { opacity: .45; cursor: default; }
+    .mrow { display: flex; gap: 8px; justify-content: center; }
+    .mback { background: none; border: none; color: #aab4e8; font-size: 14px; cursor: pointer; margin-top: 4px; }
+    .mhint { font-size: 13.5px; opacity: .85; line-height: 1.45; }
+    #menu input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 10px; border: 1px solid #5a6bb8; background: #0d1226; color: #fff; font-size: 24px; letter-spacing: 6px; text-align: center; text-transform: uppercase; }
+    #lobbyCode { font-size: 38px; font-weight: 700; letter-spacing: 8px; color: #ffd24a; }
+    #lobbyLink { font-size: 13px; letter-spacing: 0; padding: 8px; }
+    .pdot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #666; margin-right: 6px; }
+    .pdot.on { background: #4bd86b; }
     body.guest #help, body.guest #tools, body.guest #shareBox, body.guest #watchBox { display: none !important; }
     body.guest #guestBar { display: flex; }
     body.guest #gStatus { display: block; }
@@ -39,7 +66,7 @@
     }
   </script>
 </head>
-<body>
+<body class="menu">
   <div id="ui">
     <h1>Рыцарь: Пленница дракона</h1>
     <div id="lvl"></div>
@@ -64,11 +91,61 @@
       <div>Код: <span id="shareCode">------</span></div>
       <button class="btn" id="copyBtn">Скопировать ссылку</button>
       <div id="viewers" style="margin-top:6px">Зрителей: 0</div>
+      <div style="margin-top:6px;opacity:.8">Друг может войти вторым игроком: Меню → Мультиплеер → Войти (тот же код).</div>
     </div>
     <div id="watchBox">
       <div>Введи код игрока:</div>
       <input id="watchCode" maxlength="6" placeholder="ABC123">
       <button class="btn" id="watchGo">Смотреть</button>
+    </div>
+  </div>
+  <div id="menu">
+    <div class="mbox">
+      <h1 class="mtitle">Рыцарь<small>ПЛЕННИЦА ДРАКОНА</small></h1>
+
+      <div class="screen show" id="sc-main">
+        <button class="mbtn big" id="mStart">▶ Начать игру</button>
+        <div class="mrow"><button class="btn" id="mSound">🔊 Звук</button><button class="btn" id="mDiff">⚔ Сложность: МЕГА</button></div>
+        <div class="mhint">Quest 2: выбери режим, затем нажми «Enter VR». Компьютер: WASD, мышь, клик — удар, Shift — блок.</div>
+      </div>
+
+      <div class="screen" id="sc-role">
+        <button class="mbtn" id="rPlayer">🗡 Игрок<small>Играть самому. Зрителя можно пригласить уже во время игры.</small></button>
+        <button class="mbtn" id="rMulti">🤝 Мультиплеер · 2 игрока<small>Пройти игру вдвоём вместе с другом.</small></button>
+        <button class="mbtn" id="rSpec">👁 Зритель<small>Смотреть, как играет другой человек (нужен код).</small></button>
+        <button class="mback" data-go="main">← Назад</button>
+      </div>
+
+      <div class="screen" id="sc-watch">
+        <div class="mhint">Введи код игрока. Зритель сможет войти в игру, только когда игрок её начнёт.</div>
+        <input id="mWatchCode" maxlength="6" placeholder="ABC123" autocomplete="off">
+        <button class="mbtn big" id="mWatchGo">Смотреть</button>
+        <button class="mback" data-go="role">← Назад</button>
+      </div>
+
+      <div class="screen" id="sc-multi">
+        <button class="mbtn" id="mCreate">➕ Создать комнату<small>Ты — хозяин. Друг входит по коду.</small></button>
+        <button class="mbtn" id="mJoin">🔑 Войти в комнату друга<small>Нужен код от хозяина.</small></button>
+        <button class="mback" data-go="role">← Назад</button>
+      </div>
+
+      <div class="screen" id="sc-join">
+        <div class="mhint">Введи код комнаты, который прислал друг.</div>
+        <input id="mJoinCode" maxlength="6" placeholder="ABC123" autocomplete="off">
+        <button class="mbtn big" id="mJoinGo">Войти</button>
+        <button class="mback" data-go="multi">← Назад</button>
+      </div>
+
+      <div class="screen" id="sc-lobby">
+        <div class="mhint" id="lobbyHint">Создаём комнату…</div>
+        <div id="lobbyCode">------</div>
+        <input id="lobbyLink" readonly>
+        <button class="btn" id="lobbyCopy">Скопировать ссылку</button>
+        <div class="mhint"><span class="pdot on"></span>Игрок 1 (ты) &nbsp; <span class="pdot" id="p2dot"></span><span id="p2txt">Игрок 2: ждём…</span></div>
+        <div class="mhint" id="lobbySpec">Зрителей в ожидании: 0</div>
+        <button class="mbtn big" id="lobbyGo" disabled>▶ Начать игру</button>
+        <button class="mback" id="lobbyCancel">← Отмена</button>
+      </div>
     </div>
   </div>
   <div id="msg"></div>
